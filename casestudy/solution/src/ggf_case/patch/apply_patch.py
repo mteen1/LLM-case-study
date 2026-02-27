@@ -36,6 +36,38 @@ def _collapse_blank_runs(lines: list[str]) -> list[str]:
     return collapsed
 
 
+def _resolve_patch_path(working_dir: Path, patch_path: str) -> Path:
+    """
+    Resolve patch paths robustly.
+    Handles model mistakes like missing `src/` prefix or leading `./`.
+    """
+    raw = patch_path.strip().strip('"').strip("'").replace("\\", "/")
+    candidates: list[str] = []
+    if raw:
+        candidates.append(raw)
+        if raw.startswith("./"):
+            candidates.append(raw[2:])
+        if not raw.startswith("src/"):
+            candidates.append(f"src/{raw.lstrip('./')}")
+
+    seen: set[str] = set()
+    for rel in candidates:
+        rel = rel.strip().lstrip("/")
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        candidate = working_dir / rel
+        if candidate.exists():
+            return candidate
+
+    fallback = candidates[0] if candidates else raw
+    return working_dir / fallback.strip().lstrip("/")
+
+
+def _has_meaningful_context(lines: list[str]) -> bool:
+    return any(line.strip() for line in lines)
+
+
 def _fix_hunk_headers(diff_text: str) -> str:
     """
     Recalculates unified diff hunk headers (@@ -start,len +start,len @@)
@@ -247,15 +279,20 @@ def _fuzzy_apply(
     applied_files = []
     
     for file_path, file_hunks in hunks.items():
-        full_path = working_dir / file_path
+        full_path = _resolve_patch_path(working_dir, file_path)
         if not full_path.exists():
-            errors.append(f"File not found: {file_path}")
-            continue
+            # Allow creating new files when diff hunks are additive-only.
+            can_create = all(not _has_meaningful_context(removes) for _, removes, _ in file_hunks)
+            if can_create:
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path.write_text("", encoding="utf-8")
+            else:
+                errors.append(f"File not found: {file_path}")
+                continue
             
         try:
             content = full_path.read_text(encoding="utf-8")
-            file_lines = content.splitlines()
-            new_file_lines = list(file_lines)
+            new_file_lines = content.splitlines()
             
             # Apply hunks in reverse to preserve line offsets
             # Sort by old_start descending
@@ -278,12 +315,12 @@ def _fuzzy_apply(
                 match_found = False
                 
                 # Search window around suggested line
-                for offset in [0, -1, 1, -2, 2, -3, 3, -5, 5, -10, 10]:
+                for offset in [0, -1, 1, -2, 2, -3, 3, -5, 5, -10, 10, -20, 20]:
                     check_idx = start_idx + offset
-                    if check_idx < 0 or check_idx + len(match_removes) > len(file_lines):
+                    if check_idx < 0 or check_idx + len(match_removes) > len(new_file_lines):
                         continue
                     
-                    if file_lines[check_idx : check_idx + len(match_removes)] == match_removes:
+                    if new_file_lines[check_idx : check_idx + len(match_removes)] == match_removes:
                         # Found exact match
                         new_file_lines[check_idx : check_idx + len(match_removes)] = match_adds
                         match_found = True
@@ -292,19 +329,25 @@ def _fuzzy_apply(
                 if not match_found:
                     # 2. Try fuzzy match (ignore whitespace)
                     removes_stripped = [l.strip() for l in match_removes]
-                    for check_idx in range(len(file_lines) - len(match_removes) + 1):
-                        window_stripped = [l.strip() for l in file_lines[check_idx : check_idx + len(match_removes)]]
+                    for check_idx in range(len(new_file_lines) - len(match_removes) + 1):
+                        window_stripped = [l.strip() for l in new_file_lines[check_idx : check_idx + len(match_removes)]]
                         if window_stripped == removes_stripped:
                             new_file_lines[check_idx : check_idx + len(match_removes)] = match_adds
                             match_found = True
                             break
+
+                if not match_found and not match_removes:
+                    # Pure-add hunk for new/empty context: insert near suggested position.
+                    insert_idx = min(max(0, start_idx), len(new_file_lines))
+                    new_file_lines[insert_idx:insert_idx] = match_adds
+                    match_found = True
                             
                 if not match_found:
                     errors.append(f"Could not find context for hunk in {file_path} near line {old_start}")
 
             if not dry_run and not errors:
                 full_path.write_text("\n".join(new_file_lines) + ("\n" if content.endswith("\n") else ""), encoding="utf-8")
-                applied_files.append(file_path)
+                applied_files.append(str(full_path.relative_to(working_dir)))
                 
         except Exception as e:
             errors.append(f"Failed to process {file_path}: {e}")

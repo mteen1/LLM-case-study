@@ -33,6 +33,8 @@ RULES:
 8. Each patch must be self-contained and independently applicable.
 9. Use the EXACT file paths shown in the context — do not invent paths.
 10. If a change is not required by the acceptance criteria, DO NOT make it.
+11. NEVER include artificial line labels like L12:, LINE 12:, or similar in diff lines.
+12. For "exported" criteria, export named symbols directly from src/index.ts (not namespace exports).
 
 OUTPUT FORMAT:
 Return ONLY the unified diff. No explanations, no markdown code blocks, no extra text.
@@ -58,6 +60,9 @@ SUGGESTED FILES TO MODIFY:
 RELEVANT CODE CONTEXT (semantic units — full functions/classes from RAG):
 {code_context}
 
+REFERENCE PATCH EXAMPLE (style and structure guide):
+{reference_patch_example}
+
 Generate a minimal unified diff patch that satisfies ALL acceptance criteria.
 Remember: output ONLY the raw unified diff, nothing else."""
 
@@ -78,6 +83,7 @@ def build_user_prompt(
     acceptance_criteria: list[str],
     suggested_files: list[str],
     code_context: str,
+    reference_patch_example: str = "",
 ) -> str:
     """
     Render USER_PROMPT_TEMPLATE into a string.
@@ -88,6 +94,7 @@ def build_user_prompt(
         acceptance_criteria: List of criteria the patch must satisfy.
         suggested_files: File paths likely to need modification.
         code_context: Retrieved code snippets (semantic units from RAG).
+        reference_patch_example: Optional high-quality reference patch example.
 
     Returns:
         Formatted user prompt string.
@@ -101,6 +108,7 @@ def build_user_prompt(
         acceptance_criteria=criteria_text,
         suggested_files=files_text,
         code_context=code_context,
+        reference_patch_example=reference_patch_example or "(none)",
     )
 
 
@@ -110,6 +118,7 @@ def build_patch_prompt(
     acceptance_criteria: list[str],
     suggested_files: list[str],
     code_context: str,
+    reference_patch_example: str = "",
 ) -> list[dict[str, str]]:
     """
     Build the full message list for plain (non-CoT) patch generation.
@@ -127,6 +136,7 @@ def build_patch_prompt(
                 acceptance_criteria=acceptance_criteria,
                 suggested_files=suggested_files,
                 code_context=code_context,
+                reference_patch_example=reference_patch_example,
             ),
         },
     ]

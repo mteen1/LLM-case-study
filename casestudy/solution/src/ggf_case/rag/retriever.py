@@ -248,22 +248,14 @@ def retrieve(
 def format_context(results: list[RetrievalResult], max_tokens: int = 4000) -> str:
     """
     Format retrieval results into a context string for the LLM.
-    Includes explicit line numbers for each line.
+    Uses raw code content to avoid LNN-prefix leakage into generated diffs.
     """
     parts: list[str] = []
     total_len = 0
 
     for r in results:
         header = f"=== {r.chunk.file_path} (lines {r.chunk.start_line}-{r.chunk.end_line}) ==="
-        
-        # Add line numbers to content
-        numbered_lines = []
-        for i, line in enumerate(r.chunk.content.split("\n")):
-            line_num = r.chunk.start_line + i
-            numbered_lines.append(f"L{line_num}: {line}")
-        
-        content_with_numbers = "\n".join(numbered_lines)
-        section = f"{header}\n{content_with_numbers}\n"
+        section = f"{header}\n{r.chunk.content}\n"
 
         if total_len + len(section) > max_tokens * 4:
             break

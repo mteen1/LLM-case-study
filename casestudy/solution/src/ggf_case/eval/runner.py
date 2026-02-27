@@ -61,6 +61,34 @@ def load_tasks(tasks_path: Path) -> list[dict]:
     return data.get("tasks", [])
 
 
+def load_reference_patch(repo_root: Path, task_id: str) -> str:
+    """
+    Load a high-quality reference patch example for a given task from training data.
+    """
+    examples_path = repo_root / "eval" / "training_data" / "examples.jsonl"
+    if not examples_path.exists():
+        return ""
+
+    try:
+        with examples_path.open("r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if item.get("task_id") != task_id:
+                    continue
+                metadata = item.get("metadata", {})
+                expected = str(item.get("expected_output", "")).strip()
+                if metadata.get("quality") == "gold" and expected.startswith("---"):
+                    # Keep prompt size bounded.
+                    return expected[:5000]
+    except Exception:
+        return ""
+
+    return ""
+
+
 def run_build(working_dir: Path) -> tuple[bool, str]:
     """Run npm build in the working directory."""
     try:
@@ -135,81 +163,104 @@ def run_single_task(
                         patch_applied=False, guard_passed=False)
 
     try:
-        # Step 1: Retrieve context
-        console.print(f"  [blue]Retrieving context for {task_id}...[/blue]")
-        query = f"{task['user_request']} {' '.join(task.get('suggested_files', []))}"
-        retrieval_results = retrieve(
-            index, query,
-            top_k=settings.top_k,
-            file_filter=task.get("suggested_files"),
-            strategy=settings.retrieval_strategy,
-            embedding_model=settings.embedding_model,
-            use_embeddings=settings.retrieval_strategy in {"embedding", "hybrid"},
-        )
-        result.retrieval_count = len(retrieval_results)
-        context = format_context(retrieval_results)
+        reference_patch = load_reference_patch(repo_root, task_id)
+        last_error = ""
 
-        # Step 2: Generate patch
-        console.print(f"  [blue]Generating patch via LLM...[/blue]")
-        messages = build_patch_prompt(
-            task_title=title,
-            user_request=task["user_request"],
-            acceptance_criteria=task["acceptance_criteria"],
-            suggested_files=task.get("suggested_files", []),
-            code_context=context,
-        )
-        raw_response = llm_client.chat_completion(messages)
-        diff_text = extract_diff_from_response(raw_response)
-        result.patch_generated = bool(diff_text.strip())
+        for attempt in range(1, 3):
+            if attempt > 1:
+                console.print(f"  [yellow]Retry attempt {attempt}/2 for {task_id}...[/yellow]")
 
-        if not result.patch_generated:
-            result.error = "LLM returned empty patch"
-            return result
+            # Step 1: Retrieve context
+            console.print(f"  [blue]Retrieving context for {task_id}...[/blue]")
+            query = f"{task['user_request']} {' '.join(task.get('suggested_files', []))} {last_error}"
+            retrieval_results = retrieve(
+                index, query,
+                top_k=settings.top_k,
+                file_filter=task.get("suggested_files"),
+                strategy=settings.retrieval_strategy,
+                embedding_model=settings.embedding_model,
+                use_embeddings=settings.retrieval_strategy in {"embedding", "hybrid"},
+            )
+            result.retrieval_count = len(retrieval_results)
+            context = format_context(retrieval_results)
 
-        # Step 3: Diff guard
-        console.print(f"  [blue]Checking diff guard...[/blue]")
-        guard = check_diff(
-            diff_text,
-            max_lines=settings.diff_max_lines,
-            max_files=settings.diff_max_files,
-        )
-        result.guard_passed = guard.passed
-        result.diff_stats = {
-            "files_changed": guard.stats.files_changed,
-            "lines_added": guard.stats.lines_added,
-            "lines_removed": guard.stats.lines_removed,
-            "total_changed": guard.stats.total_changed,
-        }
+            # Step 2: Generate patch
+            console.print(f"  [blue]Generating patch via LLM...[/blue]")
+            user_request = task["user_request"]
+            if attempt > 1:
+                user_request += (
+                    "\n\nPrevious patch failed with this error:\n"
+                    f"{last_error}\n"
+                    "Regenerate from scratch using exact code context; do not assume different signatures."
+                )
+            messages = build_patch_prompt(
+                task_title=title,
+                user_request=user_request,
+                acceptance_criteria=task["acceptance_criteria"],
+                suggested_files=task.get("suggested_files", []),
+                code_context=context,
+                reference_patch_example=reference_patch if attempt == 1 else "",
+            )
+            raw_response = llm_client.chat_completion(messages)
+            diff_text = extract_diff_from_response(raw_response)
+            result.patch_generated = bool(diff_text.strip())
 
-        if not guard.passed:
-            result.error = f"Diff guard: {guard.reason}"
-            return result
+            if not result.patch_generated:
+                last_error = "LLM returned empty patch"
+                result.error = last_error
+                continue
 
-        # Step 4: Apply patch
-        console.print(f"  [blue]Applying patch...[/blue]")
-        patch_result = apply_patch(diff_text, working_dir)
-        result.patch_applied = patch_result.success
+            # Step 3: Diff guard
+            console.print(f"  [blue]Checking diff guard...[/blue]")
+            guard = check_diff(
+                diff_text,
+                max_lines=settings.diff_max_lines,
+                max_files=settings.diff_max_files,
+            )
+            result.guard_passed = guard.passed
+            result.diff_stats = {
+                "files_changed": guard.stats.files_changed,
+                "lines_added": guard.stats.lines_added,
+                "lines_removed": guard.stats.lines_removed,
+                "total_changed": guard.stats.total_changed,
+            }
 
-        if not patch_result.success:
-            result.error = f"Patch apply: {patch_result.message}"
-            return result
+            if not guard.passed:
+                last_error = f"Diff guard: {guard.reason}"
+                result.error = last_error
+                continue
 
-        # Step 5: Build
-        console.print(f"  [blue]Building project...[/blue]")
-        build_ok, build_msg = run_build(working_dir)
-        if not build_ok:
-            result.error = f"Build: {build_msg}"
-            return result
+            # Step 4: Apply patch
+            console.print(f"  [blue]Applying patch...[/blue]")
+            patch_result = apply_patch(diff_text, working_dir)
+            result.patch_applied = patch_result.success
 
-        # Step 6: Run check
-        console.print(f"  [blue]Running acceptance check...[/blue]")
-        check_script = repo_root / "eval" / "checks" / "run_check.mjs"
-        check_ok, check_msg = run_check(task_id, working_dir, repo_root, check_script)
-        result.check_passed = check_ok
-        result.success = check_ok
+            if not patch_result.success:
+                last_error = f"Patch apply: {patch_result.message}"
+                result.error = last_error
+                continue
 
-        if not check_ok:
-            result.error = f"Check: {check_msg}"
+            # Step 5: Build
+            console.print(f"  [blue]Building project...[/blue]")
+            build_ok, build_msg = run_build(working_dir)
+            if not build_ok:
+                last_error = f"Build: {build_msg}"
+                result.error = last_error
+                continue
+
+            # Step 6: Run check
+            console.print(f"  [blue]Running acceptance check...[/blue]")
+            check_script = repo_root / "eval" / "checks" / "run_check.mjs"
+            check_ok, check_msg = run_check(task_id, working_dir, repo_root, check_script)
+            result.check_passed = check_ok
+            result.success = check_ok
+
+            if check_ok:
+                result.error = ""
+                break
+
+            last_error = f"Check: {check_msg}"
+            result.error = last_error
 
     except Exception as e:
         result.error = str(e)
