@@ -77,9 +77,112 @@ def extract_imports(content: str) -> list[str]:
 
 def _find_ast_boundaries(lines: list[str]) -> list[tuple[int, int, str]]:
     """Find function/class/interface boundaries in TypeScript code.
-    Returns list of (start_line_0indexed, end_line_0indexed, symbol_name)."""
-    # TODO: Implement
-    raise NotImplementedError("TODO")
+    Returns list of (start_line_0indexed, end_line_0indexed, symbol_name).
+
+    Uses regex to detect top-level declarations, then brace-depth matching
+    to find the closing brace. Handles nested braces correctly.
+    String literals and template literals are skipped to avoid false brace counts.
+    """
+    # Patterns ordered by specificity — first match wins
+    DECL_PATTERNS: list[re.Pattern] = [
+        # export (async) function name
+        re.compile(r'^(?:export\s+(?:default\s+)?)?(?:async\s+)?function[*]?\s+(\w+)'),
+        # export abstract class / class
+        re.compile(r'^(?:export\s+)?(?:abstract\s+)?class\s+(\w+)'),
+        # export interface
+        re.compile(r'^(?:export\s+)?interface\s+(\w+)'),
+        # export type alias with block: export type X = { ...
+        re.compile(r'^(?:export\s+)?type\s+(\w+)\s*=\s*\{'),
+        # export const/let/var x = (async)? function | arrow fn
+        re.compile(r'^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:function|\()'),
+    ]
+
+    boundaries: list[tuple[int, int, str]] = []
+    n = len(lines)
+    i = 0
+
+    while i < n:
+        stripped = lines[i].lstrip()
+
+        # Skip blank lines, comment-only lines, and import/export-from lines
+        if (
+            not stripped
+            or stripped.startswith('//')
+            or stripped.startswith('*')
+            or stripped.startswith('/*')
+            or re.match(r'^import\s', stripped)
+            or re.match(r'^export\s+\{', stripped)
+            or re.match(r'^export\s+\*', stripped)
+        ):
+            i += 1
+            continue
+
+        symbol: str = ""
+        for pattern in DECL_PATTERNS:
+            m = pattern.match(stripped)
+            if m:
+                symbol = m.group(1)
+                break
+
+        if not symbol:
+            i += 1
+            continue
+
+        # Found a declaration — walk forward counting braces to find the end
+        start = i
+        depth = 0
+        found_open = False
+        in_str_single = False
+        in_str_double = False
+        in_template = 0  # counter for nested template literals
+        in_line_comment = False
+        prev_ch = ''
+
+        j = i
+        closed = False
+        while j < n:
+            in_line_comment = False
+            line = lines[j]
+            k = 0
+            while k < len(line):
+                ch = line[k]
+                # Line comment — skip rest of line
+                if not in_str_single and not in_str_double and in_template == 0:
+                    if ch == '/' and k + 1 < len(line) and line[k + 1] == '/':
+                        break  # skip to next line
+                # Toggle string state
+                if ch == "'" and not in_str_double and in_template == 0 and prev_ch != '\\':
+                    in_str_single = not in_str_single
+                elif ch == '"' and not in_str_single and in_template == 0 and prev_ch != '\\':
+                    in_str_double = not in_str_double
+                elif ch == '`' and not in_str_single and not in_str_double and prev_ch != '\\':
+                    if in_template > 0:
+                        in_template -= 1
+                    else:
+                        in_template += 1
+                elif not in_str_single and not in_str_double:
+                    if ch == '{':
+                        depth += 1
+                        found_open = True
+                    elif ch == '}':
+                        depth -= 1
+                        if found_open and depth == 0:
+                            boundaries.append((start, j, symbol))
+                            i = j + 1
+                            closed = True
+                            break
+                prev_ch = ch
+                k += 1
+            if closed:
+                break
+            j += 1
+
+        if not closed:
+            # No matching brace found — treat declaration line as a single-line chunk
+            boundaries.append((start, start, symbol))
+            i = start + 1
+
+    return boundaries
 
 
 def chunk_file(
@@ -182,9 +285,57 @@ def _chunk_ast(
     lang: str,
     file_imports: list[str],
 ) -> list[CodeChunk]:
-    """AST-aware chunking at function/class boundaries."""
-    # TODO: Implement
-    raise NotImplementedError("TODO")
+    """AST-aware chunking at function/class/interface boundaries.
+
+    Each top-level declaration (function, class, interface) becomes its
+    own chunk, preserving semantic cohesion for retrieval. A header chunk
+    is prepended for file-level imports and ambient declarations. Falls
+    back to fixed-window chunking if no AST boundaries are detected.
+    """
+    boundaries = _find_ast_boundaries(lines)
+
+    if not boundaries:
+        # No parseable boundaries — degrade gracefully to fixed chunking
+        return _chunk_fixed(lines, rel_path, lang, file_imports)
+
+    chunks: list[CodeChunk] = []
+
+    # --- Header chunk: everything before the first declaration ---
+    first_start = boundaries[0][0]
+    if first_start > 0:
+        header_content = "\n".join(lines[:first_start])
+        if header_content.strip():
+            chunks.append(CodeChunk(
+                file_path=rel_path,
+                start_line=1,
+                end_line=first_start,
+                content=header_content,
+                content_hash=hash_content(header_content),
+                language=lang,
+                symbols=extract_symbols(header_content),
+                imports=file_imports,
+                chunk_type="ast",
+            ))
+
+    # --- One chunk per declaration block ---
+    for start, end, symbol in boundaries:
+        chunk_content = "\n".join(lines[start : end + 1])
+        if not chunk_content.strip():
+            continue
+        chunks.append(CodeChunk(
+            file_path=rel_path,
+            start_line=start + 1,   # convert to 1-indexed
+            end_line=end + 1,
+            content=chunk_content,
+            content_hash=hash_content(chunk_content),
+            language=lang,
+            symbols=[symbol] if symbol else extract_symbols(chunk_content),
+            imports=file_imports,
+            chunk_type="ast",
+        ))
+
+    # If for some reason we ended up with nothing, fall back
+    return chunks if chunks else _chunk_fixed(lines, rel_path, lang, file_imports)
 
 
 # ============================================================================
