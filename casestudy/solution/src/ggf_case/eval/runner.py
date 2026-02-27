@@ -61,32 +61,75 @@ def load_tasks(tasks_path: Path) -> list[dict]:
     return data.get("tasks", [])
 
 
-def load_reference_patch(repo_root: Path, task_id: str) -> str:
-    """
-    Load a high-quality reference patch example for a given task from training data.
-    """
-    examples_path = repo_root / "eval" / "training_data" / "examples.jsonl"
-    if not examples_path.exists():
-        return ""
+def _compact_error(error: str, max_len: int = 320) -> str:
+    """Normalize and truncate verbose error text before feeding it back to prompts."""
+    compact = " ".join(error.split())
+    return compact[:max_len]
 
-    try:
-        with examples_path.open("r", encoding="utf-8") as f:
-            for raw_line in f:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                item = json.loads(line)
-                if item.get("task_id") != task_id:
-                    continue
-                metadata = item.get("metadata", {})
-                expected = str(item.get("expected_output", "")).strip()
-                if metadata.get("quality") == "gold" and expected.startswith("---"):
-                    # Keep prompt size bounded.
-                    return expected[:5000]
-    except Exception:
-        return ""
 
-    return ""
+def _build_retry_guidance(last_error: str) -> str:
+    """Convert raw failure text into short, bounded retry instructions."""
+    if not last_error:
+        return ""
+    if last_error.startswith("Patch apply:"):
+        return (
+            "Previous patch failed to apply. Regenerate a smaller diff with exact context lines "
+            "from target files only; avoid broad rewrites."
+        )
+    if last_error.startswith("Build:"):
+        return (
+            "Previous patch failed TypeScript build. Regenerate with strict type-safe edits and "
+            "no duplicate exports/declarations."
+        )
+    if last_error.startswith("Check:"):
+        return (
+            "Previous patch built but failed acceptance checks. Keep patch minimal and align exactly "
+            "with criteria behavior."
+        )
+    if last_error.startswith("Diff guard:"):
+        return "Previous patch violated diff limits. Regenerate with fewer hunks and fewer changed lines."
+    return f"Previous attempt failed: {_compact_error(last_error, max_len=180)}"
+
+
+def _load_suggested_file_context(
+    working_dir: Path,
+    suggested_files: list[str],
+    max_chars: int = 12000,
+) -> str:
+    """Append exact file snapshots for suggested files to stabilize patch anchors."""
+    parts: list[str] = []
+    used = 0
+    for rel_path in suggested_files:
+        full_path = working_dir / rel_path
+        if not full_path.exists() or not full_path.is_file():
+            continue
+        content = full_path.read_text(encoding="utf-8")
+        section = f"=== {rel_path} (full file snapshot) ===\n{content}\n"
+        if used + len(section) > max_chars:
+            break
+        parts.append(section)
+        used += len(section)
+    return "\n".join(parts)
+
+
+def _reset_working_sources(repo_root: Path, working_dir: Path) -> None:
+    """
+    Restore working copy sources to pristine state between attempts.
+    Prevents retry-on-top-of-broken-patch cascades.
+    """
+    source_src = repo_root / "ggf-mini-game" / "src"
+    target_src = working_dir / "src"
+    if target_src.exists():
+        shutil.rmtree(target_src)
+    shutil.copytree(source_src, target_src)
+
+    dist_dir = working_dir / "dist"
+    if dist_dir.exists():
+        shutil.rmtree(dist_dir)
+
+    tmp_patch = working_dir / ".tmp_patch.diff"
+    if tmp_patch.exists():
+        tmp_patch.unlink()
 
 
 def run_build(working_dir: Path) -> tuple[bool, str]:
@@ -102,7 +145,8 @@ def run_build(working_dir: Path) -> tuple[bool, str]:
         )
         if result.returncode == 0:
             return True, "Build succeeded"
-        return False, f"Build failed: {result.stderr[:500]}"
+        output = (result.stdout + "\n" + result.stderr).strip()
+        return False, f"Build failed: {output[:1500]}"
     except subprocess.TimeoutExpired:
         return False, "Build timed out"
     except Exception as e:
@@ -163,16 +207,16 @@ def run_single_task(
                         patch_applied=False, guard_passed=False)
 
     try:
-        reference_patch = load_reference_patch(repo_root, task_id)
         last_error = ""
 
         for attempt in range(1, 3):
             if attempt > 1:
                 console.print(f"  [yellow]Retry attempt {attempt}/2 for {task_id}...[/yellow]")
+                _reset_working_sources(repo_root, working_dir)
 
             # Step 1: Retrieve context
             console.print(f"  [blue]Retrieving context for {task_id}...[/blue]")
-            query = f"{task['user_request']} {' '.join(task.get('suggested_files', []))} {last_error}"
+            query = f"{task['user_request']} {' '.join(task.get('suggested_files', []))}".strip()
             retrieval_results = retrieve(
                 index, query,
                 top_k=settings.top_k,
@@ -183,14 +227,24 @@ def run_single_task(
             )
             result.retrieval_count = len(retrieval_results)
             context = format_context(retrieval_results)
+            exact_file_context = _load_suggested_file_context(
+                working_dir, task.get("suggested_files", [])
+            )
+            if exact_file_context:
+                context = (
+                    f"{context}\n\n"
+                    "EXACT FILE SNAPSHOTS (authoritative current code):\n"
+                    f"{exact_file_context}"
+                )
 
             # Step 2: Generate patch
             console.print(f"  [blue]Generating patch via LLM...[/blue]")
             user_request = task["user_request"]
             if attempt > 1:
+                retry_guidance = _build_retry_guidance(last_error)
                 user_request += (
-                    "\n\nPrevious patch failed with this error:\n"
-                    f"{last_error}\n"
+                    "\n\nRetry guidance:\n"
+                    f"{retry_guidance}\n"
                     "Regenerate from scratch using exact code context; do not assume different signatures."
                 )
             messages = build_patch_prompt(
@@ -199,7 +253,6 @@ def run_single_task(
                 acceptance_criteria=task["acceptance_criteria"],
                 suggested_files=task.get("suggested_files", []),
                 code_context=context,
-                reference_patch_example=reference_patch if attempt == 1 else "",
             )
             raw_response = llm_client.chat_completion(messages)
             diff_text = extract_diff_from_response(raw_response)

@@ -313,6 +313,13 @@ def _fuzzy_apply(
                 # 1. Try exact match at suggested line
                 start_idx = max(0, old_start - 1)
                 match_found = False
+
+                # Reject pathological hunks whose anchor line is wildly out of range.
+                if match_removes and old_start > len(new_file_lines) + 200:
+                    errors.append(
+                        f"Hunk line out of range in {file_path}: {old_start} (file has {len(new_file_lines)} lines)"
+                    )
+                    continue
                 
                 # Search window around suggested line
                 for offset in [0, -1, 1, -2, 2, -3, 3, -5, 5, -10, 10, -20, 20]:
@@ -353,7 +360,10 @@ def _fuzzy_apply(
             errors.append(f"Failed to process {file_path}: {e}")
 
     if errors:
-        return PatchResult(success=False, message=f"Fuzzy apply failed: {'; '.join(errors)}")
+        shown = errors[:8]
+        remaining = len(errors) - len(shown)
+        tail = f"; ... ({remaining} more)" if remaining > 0 else ""
+        return PatchResult(success=False, message=f"Fuzzy apply failed: {'; '.join(shown)}{tail}")
         
     return PatchResult(success=True, message=f"Fuzzy applied to {', '.join(applied_files)}")
 
