@@ -115,8 +115,9 @@ Step 1 — Understand the request:
   Carefully read the TASK and USER REQUEST. Identify the exact behaviour change required.
 
 Step 2 — Locate the code:
-  From the RELEVANT CODE CONTEXT (which contains semantic code units — full functions or classes),
-  pinpoint the precise lines that need to change. Do NOT assume lines outside the context exist.
+  From the RELEVANT CODE CONTEXT (which contains numbered lines in `LINE_NUM | CONTENT` format),
+  pinpoint the precise line numbers that need to change.
+  Use these exact line numbers for your diff hunk headers (`@@ -start,count +start,count @@`).
 
 Step 3 — Plan a minimal patch:
   Identify the smallest possible change (minimal hunks) that satisfies all ACCEPTANCE CRITERIA.
@@ -126,7 +127,31 @@ Step 4 — Guard check mental model:
   Validate your plan: does it touch ≤ 6 files and ≤ 250 changed lines?
   If not, trim scope aggressively.
 
-Step 5 — Output:
+Step 5 — Write the Unified Diff:
+  CRITICAL: You must write a strictly valid unified diff.
+  - Start with `--- a/file/path` and `+++ b/file/path` headers.
+  - Follow with `@@ -start,count +start,count @@` hunk headers using the LINE_NUMs from context.
+  - Unchanged context lines MUST start with a single space.
+  - Added lines MUST start with `+`.
+  - Removed lines MUST start with `-`.
+  - DO NOT skip or abbreviate context lines. Provide exactly the context needed.
+  - Empty context lines MUST start with a single space, not be completely empty.
+  - REMOVE the `LNN: ` prefix when writing the diff — the diff must contain only raw code.
+  - The first line after `@@` MUST be the exact line at the start_line you specified.
+  - CRITICAL: Leading whitespace (spaces/tabs) MUST match the context exactly. If the code is indented with 2 spaces, your context lines and modified lines must also use 2 spaces.
+
+Example of a correct hunk (adding a function after line 13):
+```diff
+@@ -11,3 +11,6 @@
+ export function isPaused(state: GameState): boolean {
+   return state.paused;
+ }
++export function togglePause(state: GameState): GameState {
++  return { ...state, paused: !state.paused };
++}
+```
+
+Step 6 — Output:
   Return a JSON object that exactly matches this schema:
   {{
     "analysis": {{

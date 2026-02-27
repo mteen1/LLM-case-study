@@ -212,7 +212,7 @@ def retrieve_bm25(
         # Apply optional file filter
         if file_filter:
             chunk_path = bm25_index.chunks[idx].file_path
-            if not any(f in chunk_path for f in file_filter):
+            if not any(f.endswith(chunk_path) for f in file_filter):
                 continue
 
         s = bm25_score(query_tokens, idx, bm25_index, k1=k1, b=b)

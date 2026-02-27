@@ -3,6 +3,7 @@ Patch application using git apply.
 Applies unified diffs to a working copy of the codebase.
 """
 
+import re
 import subprocess
 import shutil
 import tempfile
@@ -20,6 +21,65 @@ class PatchResult:
     success: bool
     message: str
     patch_file: str = ""
+
+
+def _fix_hunk_headers(diff_text: str) -> str:
+    """
+    Recalculates unified diff hunk headers (@@ -start,len +start,len @@)
+    to match the actual line counts in each hunk. LLMs often miscount.
+    """
+    lines = diff_text.splitlines()
+    fixed_lines = []
+    
+    hunk_header_re = re.compile(r'^@@ -(\d+),?\d* \+(\d+),?\d* @@(.*)')
+    
+    current_header_idx = -1
+    orig_count = 0
+    new_count = 0
+    
+    for i in range(len(lines)):
+        line = lines[i]
+        match = hunk_header_re.match(line)
+        
+        if match:
+            if current_header_idx != -1:
+                h_match = hunk_header_re.match(fixed_lines[current_header_idx])
+                s_orig, s_new, tail = h_match.groups()
+                fixed_lines[current_header_idx] = f"@@ -{s_orig},{orig_count} +{s_new},{new_count} @@{tail}"
+            
+            current_header_idx = len(fixed_lines)
+            orig_count = 0
+            new_count = 0
+            fixed_lines.append(line)
+        elif current_header_idx != -1:
+            if (line.startswith('---') and not line.startswith('--- ')) or (line.startswith('+++') and i+1 < len(lines) and lines[i+1].startswith('@@')):
+                # Note: --- is used for separators sometimes, but --- path is for headers.
+                pass 
+            
+            if line.startswith('--- ') or (line.startswith('+++ ') and i+1 < len(lines) and lines[i+1].startswith('@@')):
+                 h_match = hunk_header_re.match(fixed_lines[current_header_idx])
+                 s_orig, s_new, tail = h_match.groups()
+                 fixed_lines[current_header_idx] = f"@@ -{s_orig},{orig_count} +{s_new},{new_count} @@{tail}"
+                 current_header_idx = -1
+                 fixed_lines.append(line)
+            else:
+                if line.startswith('-'):
+                    orig_count += 1
+                elif line.startswith('+'):
+                    new_count += 1
+                else:
+                    orig_count += 1
+                    new_count += 1
+                fixed_lines.append(line)
+        else:
+            fixed_lines.append(line)
+            
+    if current_header_idx != -1:
+        h_match = hunk_header_re.match(fixed_lines[current_header_idx])
+        s_orig, s_new, tail = h_match.groups()
+        fixed_lines[current_header_idx] = f"@@ -{s_orig},{orig_count} +{s_new},{new_count} @@{tail}"
+        
+    return '\n'.join(fixed_lines)
 
 
 def apply_patch(
@@ -41,6 +101,34 @@ def apply_patch(
     if not diff_text.strip():
         return PatchResult(success=False, message="Empty patch")
 
+    # Fix empty context lines and normalize spacing
+    fixed_lines = []
+    in_hunk = False
+    for line in diff_text.split('\n'):
+        if line.startswith("@@"):
+            in_hunk = True
+        elif line.startswith("--- ") or line.startswith("+++ "):
+            in_hunk = False
+            
+        if in_hunk:
+            if line == "":
+                fixed_lines.append(" ")
+            elif not line.startswith(("+", "-", " ", "@@")):
+                # Likely a context line where LLM forgot the leading space
+                fixed_lines.append(" " + line)
+            else:
+                fixed_lines.append(line)
+        else:
+            fixed_lines.append(line)
+    
+    diff_text = '\n'.join(fixed_lines)
+    
+    # Recalculate headers
+    diff_text = _fix_hunk_headers(diff_text)
+    
+    if not diff_text.endswith('\n'):
+        diff_text += '\n'
+
     # Write diff to temp file
     try:
         patch_file = working_dir / ".tmp_patch.diff"
@@ -49,8 +137,7 @@ def apply_patch(
         return PatchResult(success=False, message=f"Failed to write patch file: {e}")
 
     try:
-        # Check if git is available
-        cmd = ["git", "apply"]
+        cmd = ["git", "apply", "-C1", "--recount", "--whitespace=nowarn"]
         if dry_run:
             cmd.append("--check")
         cmd.append(str(patch_file))
@@ -71,12 +158,11 @@ def apply_patch(
                 patch_file=str(patch_file),
             )
         else:
-            error = result.stderr.strip() or result.stdout.strip()
-            return PatchResult(
-                success=False,
-                message=f"git apply failed: {error}",
-                patch_file=str(patch_file),
-            )
+            # git apply failed, try fuzzy fallback
+            console.print(f"[yellow]git apply failed, trying fuzzy fallback...[/yellow]")
+            fuzzy_result = _fuzzy_apply(diff_text, working_dir, dry_run)
+            fuzzy_result.patch_file = str(patch_file)
+            return fuzzy_result
 
     except FileNotFoundError:
         # git not available, try manual apply
@@ -89,9 +175,120 @@ def apply_patch(
         # Clean up temp file
         try:
             if "patch_file" in locals():
-                patch_file.unlink(missing_ok=True)
+                pass # patch_file.unlink(missing_ok=True)
         except OSError:
             pass
+
+def _fuzzy_apply(
+    diff_text: str,
+    working_dir: Path,
+    dry_run: bool = False,
+) -> PatchResult:
+    """
+    Fallback manual patch application that uses fuzzy context matching.
+    """
+    current_file = None
+    # hunk: (old_start, context_removes, context_adds)
+    hunks: dict[str, list[tuple[int, list[str], list[str]]]] = {}
+
+    lines = diff_text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            if current_file not in hunks:
+                hunks[current_file] = []
+            i += 1
+            continue
+        if line.startswith("--- a/"):
+            i += 1
+            continue
+        if line.startswith("@@"):
+            match = re.search(r"@@ -(\d+)", line)
+            if match and current_file:
+                old_start = int(match.group(1))
+                removes: list[str] = []
+                adds: list[str] = []
+                i += 1
+                while i < len(lines):
+                    hline = lines[i]
+                    if hline.startswith("@@") or hline.startswith("diff ") or hline.startswith("--- ") or hline.startswith("+++ "):
+                        break
+                    if hline.startswith("-"):
+                        removes.append(hline[1:])
+                    elif hline.startswith("+"):
+                        adds.append(hline[1:])
+                    elif hline.startswith(" "):
+                        removes.append(hline[1:])
+                        adds.append(hline[1:])
+                    i += 1
+                hunks[current_file].append((old_start, removes, adds))
+                continue
+        i += 1
+
+    if not hunks:
+        return PatchResult(success=False, message="No valid hunks found for fuzzy apply")
+
+    errors = []
+    applied_files = []
+    
+    for file_path, file_hunks in hunks.items():
+        full_path = working_dir / file_path
+        if not full_path.exists():
+            errors.append(f"File not found: {file_path}")
+            continue
+            
+        try:
+            content = full_path.read_text(encoding="utf-8")
+            file_lines = content.splitlines()
+            new_file_lines = list(file_lines)
+            
+            # Apply hunks in reverse to preserve line offsets
+            # Sort by old_start descending
+            sorted_hunks = sorted(file_hunks, key=lambda x: x[0], reverse=True)
+            
+            for old_start, removes, adds in sorted_hunks:
+                # 1. Try exact match at suggested line
+                start_idx = max(0, old_start - 1)
+                match_found = False
+                
+                # Search window around suggested line
+                for offset in [0, -1, 1, -2, 2, -3, 3, -5, 5, -10, 10]:
+                    check_idx = start_idx + offset
+                    if check_idx < 0 or check_idx + len(removes) > len(file_lines):
+                        continue
+                    
+                    if file_lines[check_idx : check_idx + len(removes)] == removes:
+                        # Found exact match
+                        new_file_lines[check_idx : check_idx + len(removes)] = adds
+                        match_found = True
+                        break
+                
+                if not match_found:
+                    # 2. Try fuzzy match (ignore whitespace)
+                    removes_stripped = [l.strip() for l in removes]
+                    for check_idx in range(len(file_lines) - len(removes) + 1):
+                        window_stripped = [l.strip() for l in file_lines[check_idx : check_idx + len(removes)]]
+                        if window_stripped == removes_stripped:
+                            new_file_lines[check_idx : check_idx + len(removes)] = adds
+                            match_found = True
+                            break
+                            
+                if not match_found:
+                    errors.append(f"Could not find context for hunk in {file_path} near line {old_start}")
+
+            if not dry_run and not errors:
+                full_path.write_text("\n".join(new_file_lines) + ("\n" if content.endswith("\n") else ""), encoding="utf-8")
+                applied_files.append(file_path)
+                
+        except Exception as e:
+            errors.append(f"Failed to process {file_path}: {e}")
+
+    if errors:
+        return PatchResult(success=False, message=f"Fuzzy apply failed: {'; '.join(errors)}")
+        
+    return PatchResult(success=True, message=f"Fuzzy applied to {', '.join(applied_files)}")
 
 
 def _manual_apply(
@@ -206,7 +403,7 @@ def create_working_copy(source_dir: Path, target_dir: Path) -> Path:
 
     shutil.copytree(
         source_dir, work_dir, dirs_exist_ok=False,
-        ignore=shutil.ignore_patterns(".git", "__pycache__"),
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules"),
     )
     console.print(f"[blue]Created working copy at {work_dir}[/blue]")
     return work_dir

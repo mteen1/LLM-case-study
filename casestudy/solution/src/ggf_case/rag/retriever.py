@@ -12,6 +12,7 @@ from typing import Optional
 from rich.console import Console
 
 from .indexer import CodeChunk, CodebaseIndex
+from .bm25 import build_bm25_index, retrieve_bm25
 
 console = Console()
 
@@ -94,7 +95,9 @@ def retrieve_keyword(
     for chunk in index.chunks:
         # Apply file filter if provided
         if file_filter:
-            if not any(f in chunk.file_path for f in file_filter):
+            # Normalize: index paths are relative to src/, task paths might start with src/
+            # We check if any filter path ends with the chunk path (robust to src/ prefix)
+            if not any(f.endswith(chunk.file_path) for f in file_filter):
                 continue
 
         score = keyword_score(query, chunk)
@@ -191,14 +194,20 @@ def retrieve(
     TODO: Implement "bm25", "hybrid", and "embedding" strategies for Phase 1.
     """
     if strategy == "bm25":
-        # TODO: Implement BM25 retrieval path
-        console.print("[yellow]BM25 strategy not implemented, falling back to keyword[/yellow]")
-        return retrieve_keyword(index, query, top_k, file_filter)
+        bm25_index = build_bm25_index(index)
+        results = retrieve_bm25(bm25_index, query, top_k, file_filter=file_filter)
+        return [RetrievalResult(chunk=r.chunk, score=r.score, method="bm25") for r in results]
 
     elif strategy == "hybrid":
-        # TODO: Implement hybrid retrieval path
-        console.print("[yellow]Hybrid strategy not implemented, falling back to keyword[/yellow]")
-        return retrieve_keyword(index, query, top_k, file_filter)
+        from .hybrid import hybrid_retrieve
+        return hybrid_retrieve(
+            index,
+            query,
+            top_k=top_k,
+            use_embeddings=use_embeddings,
+            embedding_model=embedding_model,
+            file_filter=file_filter
+        )
 
     elif strategy == "embedding":
         if use_embeddings:
@@ -218,22 +227,24 @@ def retrieve(
 def format_context(results: list[RetrievalResult], max_tokens: int = 4000) -> str:
     """
     Format retrieval results into a context string for the LLM.
-
-    Args:
-        results: Retrieved code chunks.
-        max_tokens: Approximate max character budget (rough estimate).
-
-    Returns:
-        Formatted context string.
+    Includes explicit line numbers for each line.
     """
     parts: list[str] = []
     total_len = 0
 
     for r in results:
-        header = f"=== {r.chunk.file_path} (lines {r.chunk.start_line}-{r.chunk.end_line}, score: {r.score:.2f}) ==="
-        section = f"{header}\n{r.chunk.content}\n"
+        header = f"=== {r.chunk.file_path} (lines {r.chunk.start_line}-{r.chunk.end_line}) ==="
+        
+        # Add line numbers to content
+        numbered_lines = []
+        for i, line in enumerate(r.chunk.content.split("\n")):
+            line_num = r.chunk.start_line + i
+            numbered_lines.append(f"L{line_num}: {line}")
+        
+        content_with_numbers = "\n".join(numbered_lines)
+        section = f"{header}\n{content_with_numbers}\n"
 
-        if total_len + len(section) > max_tokens * 4:  # rough char-to-token ratio
+        if total_len + len(section) > max_tokens * 4:
             break
 
         parts.append(section)
