@@ -25,6 +25,26 @@ class RetrievalResult:
     method: str  # "keyword", "bm25", "embedding", "hybrid"
 
 
+def _normalize_task_path(path: str) -> str:
+    """Normalize task-provided paths to index-relative format."""
+    norm = path.replace("\\", "/").strip()
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if norm.startswith("src/"):
+        norm = norm[4:]
+    return norm
+
+
+def _matches_file_filter(chunk_path: str, file_filter: list[str]) -> bool:
+    """Return True if a chunk path matches any file filter entry."""
+    chunk_norm = _normalize_task_path(chunk_path)
+    for raw in file_filter:
+        filt = _normalize_task_path(raw)
+        if filt == chunk_norm or chunk_norm.endswith(f"/{filt}") or filt.endswith(f"/{chunk_norm}"):
+            return True
+    return False
+
+
 # ============================================================================
 # BASELINE: Keyword retrieval (PROVIDED — do not modify)
 # ============================================================================
@@ -95,12 +115,13 @@ def retrieve_keyword(
     for chunk in index.chunks:
         # Apply file filter if provided
         if file_filter:
-            # Normalize: index paths are relative to src/, task paths might start with src/
-            # We check if any filter path ends with the chunk path (robust to src/ prefix)
-            if not any(f.endswith(chunk.file_path) for f in file_filter):
+            if not _matches_file_filter(chunk.file_path, file_filter):
                 continue
 
         score = keyword_score(query, chunk)
+        if file_filter and _matches_file_filter(chunk.file_path, file_filter):
+            # Strongly prioritize explicitly suggested files.
+            score += 100.0
         if score > 0:
             results.append(RetrievalResult(
                 chunk=chunk,

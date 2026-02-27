@@ -23,6 +23,19 @@ class PatchResult:
     patch_file: str = ""
 
 
+def _collapse_blank_runs(lines: list[str]) -> list[str]:
+    """Collapse consecutive blank lines into a single blank line."""
+    collapsed: list[str] = []
+    prev_blank = False
+    for line in lines:
+        is_blank = line == ""
+        if is_blank and prev_blank:
+            continue
+        collapsed.append(line)
+        prev_blank = is_blank
+    return collapsed
+
+
 def _fix_hunk_headers(diff_text: str) -> str:
     """
     Recalculates unified diff hunk headers (@@ -start,len +start,len @@)
@@ -249,6 +262,17 @@ def _fuzzy_apply(
             sorted_hunks = sorted(file_hunks, key=lambda x: x[0], reverse=True)
             
             for old_start, removes, adds in sorted_hunks:
+                # Trailing empty context lines are frequently unstable in LLM diffs.
+                # Trim them for matching/replacement robustness.
+                match_removes = list(removes)
+                match_adds = list(adds)
+                while match_removes and match_removes[-1] == "":
+                    match_removes.pop()
+                while match_adds and match_adds[-1] == "":
+                    match_adds.pop()
+                match_removes = _collapse_blank_runs(match_removes)
+                match_adds = _collapse_blank_runs(match_adds)
+
                 # 1. Try exact match at suggested line
                 start_idx = max(0, old_start - 1)
                 match_found = False
@@ -256,22 +280,22 @@ def _fuzzy_apply(
                 # Search window around suggested line
                 for offset in [0, -1, 1, -2, 2, -3, 3, -5, 5, -10, 10]:
                     check_idx = start_idx + offset
-                    if check_idx < 0 or check_idx + len(removes) > len(file_lines):
+                    if check_idx < 0 or check_idx + len(match_removes) > len(file_lines):
                         continue
                     
-                    if file_lines[check_idx : check_idx + len(removes)] == removes:
+                    if file_lines[check_idx : check_idx + len(match_removes)] == match_removes:
                         # Found exact match
-                        new_file_lines[check_idx : check_idx + len(removes)] = adds
+                        new_file_lines[check_idx : check_idx + len(match_removes)] = match_adds
                         match_found = True
                         break
                 
                 if not match_found:
                     # 2. Try fuzzy match (ignore whitespace)
-                    removes_stripped = [l.strip() for l in removes]
-                    for check_idx in range(len(file_lines) - len(removes) + 1):
-                        window_stripped = [l.strip() for l in file_lines[check_idx : check_idx + len(removes)]]
+                    removes_stripped = [l.strip() for l in match_removes]
+                    for check_idx in range(len(file_lines) - len(match_removes) + 1):
+                        window_stripped = [l.strip() for l in file_lines[check_idx : check_idx + len(match_removes)]]
                         if window_stripped == removes_stripped:
-                            new_file_lines[check_idx : check_idx + len(removes)] = adds
+                            new_file_lines[check_idx : check_idx + len(match_removes)] = match_adds
                             match_found = True
                             break
                             

@@ -142,6 +142,9 @@ def run_single_task(
             index, query,
             top_k=settings.top_k,
             file_filter=task.get("suggested_files"),
+            strategy=settings.retrieval_strategy,
+            embedding_model=settings.embedding_model,
+            use_embeddings=settings.retrieval_strategy in {"embedding", "hybrid"},
         )
         result.retrieval_count = len(retrieval_results)
         context = format_context(retrieval_results)
@@ -254,7 +257,7 @@ def run_evaluation(
     mini_game_dir = repo_root / "ggf-mini-game"
     index_path = run_dir / "index.json"
 
-    index = index_codebase(mini_game_dir / "src")
+    index = index_codebase(mini_game_dir / "src", strategy=settings.chunk_strategy)
     save_index(index, index_path)
 
     # Initialize LLM client
@@ -314,7 +317,7 @@ def npm_install(working_dir: Path) -> None:
             "npm install",
             cwd=str(working_dir),
             capture_output=True,
-            timeout=60,
+            timeout=300,
             shell=True,  # Required on Windows for npm (.cmd)
         )
     except Exception:
